@@ -1,0 +1,72 @@
+{
+  "Uuid": "ee160601-aa97-4243-b48a-6f7c59b5ee7b",
+  "IsCustomNode": false,
+  "Description": "Compare in-memory solid volume with analytical volume.",
+  "Name": "TubeVolume",
+  "ElementResolver": {
+    "ResolutionMap": {}
+  },
+  "Inputs": [],
+  "Outputs": [],
+  "Nodes": [
+    {
+      "ConcreteType": "PythonNodeModels.PythonNode, PythonNodeModels",
+      "Code": "\"\"\"In-memory solids for a Revit Python.NET context. No document writes.\"\"\"\n\nimport math\n\nimport clr\n\nclr.AddReference(\"RevitAPI\")\nfrom Autodesk.Revit.DB import (\n    XYZ,\n    Arc,\n    BooleanOperationsType,\n    BooleanOperationsUtils,\n    CurveLoop,\n    ElementId,\n    GeometryCreationUtilities,\n    Line,\n    Plane,\n    Solid,\n    SolidOptions,\n    TessellatedFace,\n    TessellatedShapeBuilder,\n    TessellatedShapeBuilderFallback,\n    TessellatedShapeBuilderTarget,\n)\nfrom System.Collections.Generic import List\n\nMM = 1.0 / 304.8\n\n\ndef xyz(p):\n    return XYZ(p[0] * MM, p[1] * MM, p[2] * MM)\n\n\ndef polyloop(points):\n    loop = CurveLoop()\n    for a, b in zip(points, points[1:] + points[:1]):\n        loop.Append(Line.CreateBound(xyz(a), xyz(b)))\n    return loop\n\n\ndef section_loop(points, y, fillets=None):\n    fillets = fillets or {}\n    corners = []\n    for i, p in enumerate(points):\n        if i not in fillets:\n            corners.append((p, p, None))\n            continue\n        a, b = points[i - 1], points[(i + 1) % len(points)]\n\n        def unit(v):\n            d = math.hypot(*v)\n            return (v[0] / d, v[1] / d)\n\n        u = unit((a[0] - p[0], a[1] - p[1]))\n        v = unit((b[0] - p[0], b[1] - p[1]))\n        angle = math.acos(max(-1, min(1, u[0] * v[0] + u[1] * v[1])))\n        r = fillets[i]\n        t = r / math.tan(angle / 2)\n        q1 = (p[0] + u[0] * t, p[1] + u[1] * t)\n        q2 = (p[0] + v[0] * t, p[1] + v[1] * t)\n        bis = unit((u[0] + v[0], u[1] + v[1]))\n        c = (\n            p[0] + bis[0] * r / math.sin(angle / 2),\n            p[1] + bis[1] * r / math.sin(angle / 2),\n        )\n        mid = (c[0] - bis[0] * r, c[1] - bis[1] * r)\n        corners.append((q1, q2, mid))\n    loop = CurveLoop()\n    for i, (a, b, mid) in enumerate(corners):\n        prev = corners[i - 1][1]\n        loop.Append(Line.CreateBound(xyz((prev[0], y, prev[1])), xyz((a[0], y, a[1]))))\n        if mid is not None:\n            loop.Append(\n                Arc.Create(\n                    xyz((a[0], y, a[1])), xyz((b[0], y, b[1])), xyz((mid[0], y, mid[1]))\n                )\n            )\n    return loop\n\n\ndef extrude(loops, direction, distance, options):\n    return GeometryCreationUtilities.CreateExtrusionGeometry(\n        List[CurveLoop](loops), direction, distance * MM, options\n    )\n\n\ndef intersect(a, b):\n    return BooleanOperationsUtils.ExecuteBooleanOperation(\n        a, b, BooleanOperationsType.Intersect\n    )\n\n\ndef difference(a, b):\n    return BooleanOperationsUtils.ExecuteBooleanOperation(\n        a, b, BooleanOperationsType.Difference\n    )\n\n\ndef union(a, b):\n    return BooleanOperationsUtils.ExecuteBooleanOperation(\n        a, b, BooleanOperationsType.Union\n    )\n\n\ndef keep(s, normal, point):\n    # Revit retains the positive side of this plane.\n    n = XYZ(*normal).Normalize()\n    return BooleanOperationsUtils.CutWithHalfSpace(\n        s, Plane.CreateByNormalAndOrigin(n, xyz(point))\n    )\n\n\ndef circle(center, axis, radius):\n    center = xyz(center)\n    axis = axis.Normalize()\n    cross = XYZ.BasisZ if abs(axis.Z) < 0.8 else XYZ.BasisX\n    x = axis.CrossProduct(cross).Normalize()\n    y = axis.CrossProduct(x).Normalize()\n    loop = CurveLoop()\n    for start, end in [(0, math.pi), (math.pi, 2 * math.pi)]:\n        loop.Append(Arc.Create(center, radius * MM, start, end, x, y))\n    return loop\n\n\ndef cylinder(part, options):\n    a, b = xyz(part[\"a\"]), xyz(part[\"b\"])\n    axis = (b - a).Normalize()\n    ro = part.get(\"ro\", part.get(\"r\"))\n    ri = part.get(\"ri\", 0)\n    if ro is None or ro <= 0 or ri < 0 or a.DistanceTo(b) <= 0:\n        raise ValueError(\"Invalid cylinder\")\n    loops = [circle(part[\"a\"], axis, ro)]\n    if ri > 0:\n        if ri >= ro:\n            raise ValueError(\"Invalid tube radii\")\n        loops.append(circle(part[\"a\"], axis, ri))\n    return GeometryCreationUtilities.CreateExtrusionGeometry(\n        List[CurveLoop](loops), axis, a.DistanceTo(b), options\n    )\n\n\ndef plate(part, options):\n    points = part.get(\"polygon\", part.get(\"points\", part.get(\"pts\")))\n    if points[0] == points[-1]:\n        points = points[:-1]\n    vec = xyz(part[\"vector\"])\n    loops = [polyloop(points)]\n    for h in part.get(\"holes\", []):\n        loops.append(circle(h[\"center\"], vec, h[\"r\"]))\n    return GeometryCreationUtilities.CreateExtrusionGeometry(\n        List[CurveLoop](loops), vec.Normalize(), vec.GetLength(), options\n    )\n\n\ndef profile(part, options):\n    kind = part[\"section\"]\n    dims = part[\"dims\"]\n    if kind == \"CHS\":\n        dia, t = dims\n        if not 0 < t < dia / 2:\n            raise ValueError(\"Invalid tube thickness\")\n        return cylinder(\n            {\"a\": part[\"a\"], \"b\": part[\"b\"], \"ro\": dia / 2, \"ri\": dia / 2 - t}, options\n        )\n    a, b = xyz(part[\"a\"]), xyz(part[\"b\"])\n    axis = (b - a).Normalize()\n    up = XYZ(*part[\"up\"])\n    up = (up - axis * up.DotProduct(axis)).Normalize()\n    width = up.CrossProduct(axis).Normalize()\n\n    def loop(coords):\n        pts = [a + (width * w + up * h) * MM for w, h in coords]\n        result = CurveLoop()\n        for p, q in zip(pts, pts[1:] + pts[:1]):\n            result.Append(Line.CreateBound(p, q))\n        return result\n\n    d, w = dims[:2]\n    hw = w / 2\n    hd = d / 2\n    if min(d, w) <= 0:\n        raise ValueError(\"Invalid section\")\n    outer = [(-hw, -hd), (hw, -hd), (hw, hd), (-hw, hd)]\n    if kind == \"I\":\n        web, tf = dims[2:]\n        v = web / 2\n        if not 0 < web < w or not 0 < tf < hd:\n            raise ValueError(\"Invalid web or flange\")\n        outer = [\n            (-hw, -hd),\n            (hw, -hd),\n            (hw, -hd + tf),\n            (v, -hd + tf),\n            (v, hd - tf),\n            (hw, hd - tf),\n            (hw, hd),\n            (-hw, hd),\n            (-hw, hd - tf),\n            (-v, hd - tf),\n            (-v, -hd + tf),\n            (-hw, -hd + tf),\n        ]\n    elif kind == \"ANGLE\":\n        if not 0 < dims[2] < min(d, w):\n            raise ValueError(\"Invalid thickness\")\n        t = dims[2]\n        outer = [\n            (-hw, -hd),\n            (hw, -hd),\n            (hw, -hd + t),\n            (-hw + t, -hd + t),\n            (-hw + t, hd),\n            (-hw, hd),\n        ]\n    elif kind not in (\"RHS\", \"RECT\"):\n        raise ValueError(\"Unknown profile \" + kind)\n    loops = [loop(outer)]\n    if kind == \"RHS\":\n        if not 0 < dims[2] < min(hw, hd):\n            raise ValueError(\"Invalid tube thickness\")\n        t = dims[2]\n        iw = hw - t\n        ih = hd - t\n        loops.append(loop([(-iw, -ih), (iw, -ih), (iw, ih), (-iw, ih)]))\n    return GeometryCreationUtilities.CreateExtrusionGeometry(\n        List[CurveLoop](loops), axis, a.DistanceTo(b), options\n    )\n\n\ndef build_part(part, options):\n    kind = part.get(\"type\", \"cylinder\")\n    if kind in (\"tube\", \"cylinder\"):\n        solid = cylinder(part, options)\n    elif kind == \"plate\":\n        solid = plate(part, options)\n    elif kind == \"profile\":\n        solid = profile(part, options)\n    elif kind == \"mesh\":\n        vertices = [xyz(p) for p in part[\"vertices\"]]\n        ts = TessellatedShapeBuilder()\n        ts.OpenConnectedFaceSet(True)\n        for idx in part[\"faces\"]:\n            face = TessellatedFace(\n                List[XYZ]([vertices[i] for i in idx]), options.MaterialId\n            )\n            if not face.IsValidObject:\n                raise ValueError(\"Invalid triangulated steel face\")\n            ts.AddFace(face)\n        ts.CloseConnectedFaceSet()\n        ts.Target = TessellatedShapeBuilderTarget.Solid\n        ts.Fallback = TessellatedShapeBuilderFallback.Abort\n        ts.Build()\n        objects = list(ts.GetBuildResult().GetGeometricalObjects())\n        if len(objects) != 1 or not isinstance(objects[0], Solid):\n            raise ValueError(\"Triangulation did not form one closed Revit solid\")\n        solid = objects[0]\n    else:\n        raise ValueError(\"Unsupported primitive \" + kind)\n    for clip in part.get(\"clips\", []):\n        normal = XYZ(*clip[\"normal\"]).Normalize()\n        origin = xyz(clip[\"point\"])\n        cut_solid = BooleanOperationsUtils.CutWithHalfSpace(\n            solid, Plane.CreateByNormalAndOrigin(normal, origin)\n        )\n        if cut_solid is None:\n            distances = [\n                (v - origin).DotProduct(normal)\n                for edge in solid.Edges\n                for v in edge.Tessellate()\n            ]\n            if min(distances) < -0.00001:\n                raise ValueError(\n                    \"Unable to clip steel solid; half-space crosses its boundary\"\n                )\n        else:\n            solid = cut_solid\n    for cut in part.get(\"cuts\", []):\n        solid = BooleanOperationsUtils.ExecuteBooleanOperation(\n            solid, build_part(cut, options), BooleanOperationsType.Difference\n        )\n    if solid.Volume <= 1e-10:\n        raise ValueError(\"Steel part has no positive volume\")\n    return solid\n\n\ndef make_solid(part):\n    options = SolidOptions(ElementId.InvalidElementId, ElementId.InvalidElementId)\n    return build_part(part, options)\n\n\ndef rebar_curves(bar):\n    \"\"\"Convert validated millimetre centerlines into native curves without committing.\"\"\"\n    result = []\n    for curve in bar[\"curves\"]:\n        a, b = xyz(curve[\"start_mm\"]), xyz(curve[\"end_mm\"])\n        if curve[\"type\"] == \"arc\":\n            result.append(Arc.Create(a, b, xyz(curve[\"mid_mm\"])))\n        elif curve[\"type\"] == \"line\":\n            result.append(Line.CreateBound(a, b))\n        else:\n            raise ValueError(\"Unsupported curve\")\n    return result\n\ntube = make_solid({\"type\": \"tube\", \"a\": [0,0,0], \"b\": [0,0,500], \"ro\": 30, \"ri\": 24})\nexpected = math.pi * (30**2 - 24**2) * 500\nmeasured = tube.Volume * 304.8**3\nOUT = {\"volume_mm3\": measured, \"expected_mm3\": expected, \"difference_mm3\": measured - expected}\n",
+      "Engine": "PythonNet3",
+      "VariableInputPorts": true,
+      "Id": "c9540107841143489d6bce5328b8847c",
+      "NodeType": "PythonScriptNode",
+      "Inputs": [],
+      "Outputs": [
+        {
+          "Id": "c88955fd3d8a41818bc9775be4b5add8",
+          "Name": "OUT",
+          "Description": "Volume check",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "运行嵌入 Python 脚本。"
+    }
+  ],
+  "Connectors": [],
+  "Dependencies": [],
+  "NodeLibraryDependencies": [],
+  "EnableLegacyPolyCurveBehavior": false,
+  "Thumbnail": "",
+  "GraphDocumentationURL": "",
+  "ExtensionWorkspaceData": [],
+  "Author": "",
+  "Bindings": [],
+  "View": {
+    "Dynamo": {
+      "ScaleFactor": 1.0,
+      "HasRunWithoutCrash": false,
+      "IsVisibleInDynamoLibrary": true,
+      "Version": "4.2.1.5887",
+      "RunType": "Manual",
+      "RunPeriod": "1000"
+    },
+    "Camera": {},
+    "ConnectorPins": [],
+    "NodeViews": [
+      {
+        "Id": "c9540107841143489d6bce5328b8847c",
+        "Name": "Tube volume check",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "ShowGeometry": false,
+        "X": 200.0,
+        "Y": 100.0
+      }
+    ],
+    "Annotations": [],
+    "X": 0,
+    "Y": 0,
+    "Zoom": 1
+  }
+}

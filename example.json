@@ -1,0 +1,14 @@
+{
+  "units": "mm",
+  "bars": [
+    {"uid": "bar-a", "diameter_mm": 12, "points_mm": [[-100, 0, 0], [100, 0, 0]]},
+    {"uid": "bar-b", "diameter_mm": 10, "curves": [
+      {"type": "arc", "start_mm": [-60, 150, 0], "mid_mm": [0, 210, 0], "end_mm": [60, 150, 0]}
+    ]}
+  ],
+  "rods": [
+    {"uid": "rod-a", "a": [0, 10, -80], "b": [0, 10, 80], "r": 8},
+    {"uid": "rod-b", "a": [0, 225, -80], "b": [0, 225, 80], "r": 8}
+  ]
+}
+
